@@ -11,10 +11,11 @@ import time
 from collections import deque
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, UploadFile
+from fastapi import FastAPI, Form, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import UploadFile
 
 from . import registry, runner
 
@@ -33,6 +34,35 @@ app.add_middleware(
 
 # Recent tool executions (in-memory, newest first, capped).
 HISTORY: deque[dict] = deque(maxlen=50)
+
+# Max bytes accepted for a single uploaded file (25 MB, same as PhishScope's
+# message cap). Enforced with a chunked read so an oversized file is rejected
+# before its full contents are buffered in memory.
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+
+
+class UploadTooLargeError(Exception):
+    """Raised when a single uploaded file exceeds MAX_UPLOAD_BYTES."""
+
+
+async def _read_upload_capped(upload: UploadFile) -> bytes:
+    total = 0
+    chunks: list[bytes] = []
+    while True:
+        chunk = await upload.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_UPLOAD_BYTES:
+            limit_text = (
+                f"{MAX_UPLOAD_BYTES // (1024 * 1024)} MB"
+                if MAX_UPLOAD_BYTES >= 1024 * 1024
+                else f"{MAX_UPLOAD_BYTES} bytes"
+            )
+            msg = f"upload exceeds the {limit_text} per-file limit"
+            raise UploadTooLargeError(msg)
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 @app.get("/api/tools")
@@ -55,10 +85,10 @@ def api_history():
 
 @app.post("/api/run")
 async def api_run(
+    request: Request,
     tool: str = Form(...),
     action: str = Form(...),
     payload: str = Form("{}"),
-    files: list[UploadFile] = File(default=[]),
 ):
     tool_def = registry.get_tool(tool)
     action_def = registry.get_action(tool, action) if tool_def else None
@@ -68,9 +98,28 @@ async def api_run(
         fields = json.loads(payload)
     except Exception:
         fields = {}
+    # Files arrive under their field name (e.g. "eml", "image") — that name
+    # is the key the runner's argv templates ({eml}, {image}, ...) expect.
+    # The old `files: list[UploadFile]` param only bound parts named
+    # "files", so the frontend's uploads never arrived, and `f.name`
+    # crashed with AttributeError (UploadFile has no `.name`) on any
+    # upload that did arrive. Read the raw form instead: it keeps every
+    # file part keyed by its field name. NOTE: the form parser produces
+    # `starlette.datastructures.UploadFile`, NOT `fastapi.UploadFile`
+    # (FastAPI 0.165 defines its own separate class) — hence the
+    # starlette import above; isinstance against fastapi's class is
+    # always False here.
     uploads: dict[str, tuple[str, bytes]] = {}
-    for f in files:
-        uploads[f.name] = (f.filename or "upload", await f.read())
+    try:
+        form = await request.form()
+        for field_name, value in form.multi_items():
+            if isinstance(value, UploadFile):
+                uploads[field_name] = (
+                    value.filename or "upload",
+                    await _read_upload_capped(value),
+                )
+    except UploadTooLargeError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=413)
     result = runner.execute(tool_def, action_def, fields, uploads)
     HISTORY.appendleft({
         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

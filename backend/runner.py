@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,22 @@ import time
 from pathlib import Path
 
 TIMEOUT_S = 90
+
+_FILENAME_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def sanitize_filename(filename: str) -> str:
+    """Strip path separators and unsafe chars from an uploaded filename.
+
+    Only the basename is kept; anything outside [A-Za-z0-9._-] becomes
+    "_", and leading dots are stripped so ".." can never escape the
+    temp dir. Legitimate uploads are unaffected — the temp filename is
+    internal only; the tool CLI just receives a path.
+    """
+    name = filename.replace("\\", "/").split("/")[-1]
+    name = _FILENAME_SAFE_RE.sub("_", name)
+    name = name.lstrip(".")
+    return name or "upload"
 
 
 def resolve_binary(name: str) -> str:
@@ -106,7 +123,7 @@ def execute(tool: dict, action: dict, fields: dict[str, str],
             p.write_text(fields.get(src, ""), encoding="utf-8")
             paths[f"{src}_file"] = str(p)
         for name, (filename, data) in files.items():
-            p = tmp / f"{name}_{filename}".replace("/", "_")
+            p = tmp / f"{name}_{sanitize_filename(filename)}"
             p.write_bytes(data)
             paths[name] = str(p)
 
